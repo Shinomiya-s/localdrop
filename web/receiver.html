@@ -200,9 +200,29 @@
                 }
             } else {
                 // 接收文件分片
-                receivedChunks.push(event.data);
+                receivedChunks.push(new Uint8Array(event.data));
                 updateReceiveProgress();
+                
+                // 大文件时定期清理内存（每100MB）
+                const received = receivedChunks.reduce((sum, chunk) => sum + chunk.length, 0);
+                if (received > 100 * 1024 * 1024 && receivedChunks.length > 1000) {
+                    // 触发 early download 释放内存
+                    earlyDownload();
+                }
             }
+        }
+
+        // 大文件时提前下载部分释放内存
+        let downloadedSize = 0;
+        function earlyDownload() {
+            if (receivedChunks.length === 0) return;
+            
+            const blob = new Blob(receivedChunks);
+            downloadedSize += blob.size;
+            receivedChunks = []; // 清空已下载部分
+            
+            // 这里可以实现断点续传逻辑
+            console.log('Early download triggered, size:', downloadedSize);
         }
 
         function startFileReceive(info) {

@@ -160,13 +160,52 @@
         }
 
         // WebSocket 连接
+        let reconnectAttempts = 0;
+        const MAX_RECONNECT = 5;
+        
         function connectWebSocket() {
+            if (reconnectAttempts >= MAX_RECONNECT) {
+                updateStatus('error', '连接失败，请刷新页面重试');
+                return;
+            }
+            
             const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
             ws = new WebSocket(`${protocol}//${location.host}/ws?room=${roomId}&role=sender`);
             
-            ws.onopen = () => console.log('WS connected');
+            ws.onopen = () => {
+                console.log('WS connected');
+                reconnectAttempts = 0;
+            };
+            
             ws.onmessage = handleMessage;
-            ws.onclose = () => setTimeout(connectWebSocket, 3000);
+            
+            ws.onerror = (e) => {
+                console.error('WS error:', e);
+            };
+            
+            ws.onclose = () => {
+                reconnectAttempts++;
+                console.log(`WS closed, reconnecting... (${reconnectAttempts}/${MAX_RECONNECT})`);
+                setTimeout(connectWebSocket, 3000);
+            };
+        }
+        
+        function updateStatus(state, detail) {
+            const statusEl = document.getElementById('status');
+            if (!statusEl) return;
+            
+            switch(state) {
+                case 'connected':
+                    statusEl.innerHTML = '<div class="status-icon">🔗</div><div class="status-text">已连接服务器</div>';
+                    statusEl.className = 'status connected';
+                    break;
+                case 'error':
+                    statusEl.innerHTML = `<div class="status-icon">❌</div><div class="status-text">${detail || '连接错误'}</div>`;
+                    statusEl.className = 'status';
+                    statusEl.style.background = '#f8d7da';
+                    statusEl.style.color = '#721c24';
+                    break;
+            }
         }
 
         // 处理信令消息
@@ -258,13 +297,16 @@
                 size: file.size
             }));
 
-            // 分片发送
+            // 分片发送（带流控）
             const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
             for (let i = 0; i < totalChunks; i++) {
                 const start = i * CHUNK_SIZE;
                 const end = Math.min(start + CHUNK_SIZE, file.size);
                 const chunk = file.slice(start, end);
                 const buffer = await chunk.arrayBuffer();
+                
+                // 等待缓冲区清空
+                await waitForBuffer();
                 
                 dataChannel.send(buffer);
                 
@@ -275,6 +317,20 @@
 
             // 发送完成标记
             dataChannel.send(JSON.stringify({ type: 'file-done' }));
+        }
+
+        // 流控：等待 DataChannel 缓冲区清空
+        function waitForBuffer() {
+            return new Promise(resolve => {
+                const check = () => {
+                    if (dataChannel.bufferedAmount < 1024 * 1024) { // 1MB 阈值
+                        resolve();
+                    } else {
+                        setTimeout(check, 10);
+                    }
+                };
+                check();
+            });
         }
 
         function updateProgress(index, percent) {
