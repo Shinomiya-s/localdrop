@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>发送文件 - LocalDrop</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #f5f5f7;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container {
+            max-width: 600px;
+            margin: 0 auto;
+        }
+        .header {
+            text-align: center;
+            padding: 20px 0;
+        }
+        .header h1 {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .card {
+            background: white;
+            border-radius: 16px;
+            padding: 24px;
+            margin-bottom: 16px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+        }
+        .qr-section {
+            text-align: center;
+        }
+        .qr-section img {
+            width: 200px;
+            height: 200px;
+            border-radius: 12px;
+        }
+        .room-id {
+            font-size: 24px;
+            font-weight: bold;
+            color: #667eea;
+            margin: 16px 0;
+            letter-spacing: 4px;
+        }
+        .status {
+            display: inline-block;
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 14px;
+        }
+        .status.waiting {
+            background: #fff3cd;
+            color: #856404;
+        }
+        .status.connected {
+            background: #d4edda;
+            color: #155724;
+        }
+        .upload-area {
+            border: 2px dashed #ddd;
+            border-radius: 12px;
+            padding: 40px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+        .upload-area:hover {
+            border-color: #667eea;
+            background: #fafaff;
+        }
+        .upload-area input {
+            display: none;
+        }
+        .file-list {
+            margin-top: 16px;
+        }
+        .file-item {
+            display: flex;
+            align-items: center;
+            padding: 12px;
+            background: #f8f9fa;
+            border-radius: 8px;
+            margin-bottom: 8px;
+        }
+        .file-name {
+            flex: 1;
+            font-size: 14px;
+        }
+        .file-size {
+            color: #999;
+            font-size: 12px;
+        }
+        .btn {
+            padding: 12px 24px;
+            border: none;
+            border-radius: 8px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            cursor: pointer;
+            font-size: 14px;
+        }
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        .progress {
+            margin-top: 8px;
+            height: 4px;
+            background: #e0e0e0;
+            border-radius: 2px;
+            overflow: hidden;
+        }
+        .progress-bar {
+            height: 100%;
+            background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
+            transition: width 0.3s;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>📤 发送文件</h1>
+        </div>
+
+        <div class="card qr-section">
+            <img id="qr" src="" alt="扫码连接">
+            <div class="room-id" id="roomId"></div>
+            <div class="status waiting" id="status">等待接收方连接...</div>
+        </div>
+
+        <div class="card">
+            <div class="upload-area" id="uploadArea">
+                <input type="file" id="fileInput" multiple>
+                <p>点击或拖拽选择文件</p>
+                <p style="font-size: 12px; color: #999; margin-top: 8px;">支持任意格式，最大 2GB</p>
+            </div>
+            <div class="file-list" id="fileList"></div>
+        </div>
+    </div>
+
+    <script>
+        const CHUNK_SIZE = 64 * 1024; // 64KB
+        let roomId, ws, pc, dataChannel;
+        let files = [];
+
+        // 初始化
+        function init() {
+            const params = new URLSearchParams(location.search);
+            roomId = params.get('room');
+            document.getElementById('roomId').textContent = roomId;
+            document.getElementById('qr').src = '/qr?room=' + roomId;
+            
+            connectWebSocket();
+        }
+
+        // WebSocket 连接
+        function connectWebSocket() {
+            const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${location.host}/ws?room=${roomId}&role=sender`);
+            
+            ws.onopen = () => console.log('WS connected');
+            ws.onmessage = handleMessage;
+            ws.onclose = () => setTimeout(connectWebSocket, 3000);
+        }
+
+        // 处理信令消息
+        async function handleMessage(event) {
+            const msg = JSON.parse(event.data);
+            console.log('Received:', msg);
+
+            switch(msg.type) {
+                case 'peer_status':
+                    if (msg.status === 'connected') {
+                        document.getElementById('status').textContent = '已连接，可以发送文件';
+                        document.getElementById('status').className = 'status connected';
+                        initWebRTC();
+                    }
+                    break;
+                case 'answer':
+                    await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+                    break;
+                case 'candidate':
+                    await pc.addIceCandidate(new RTCIceCandidate(msg.data));
+                    break;
+            }
+        }
+
+        // 初始化 WebRTC
+        function initWebRTC() {
+            pc = new RTCPeerConnection({
+                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+            });
+
+            pc.onicecandidate = (e) => {
+                if (e.candidate) {
+                    ws.send(JSON.stringify({
+                        type: 'candidate',
+                        data: e.candidate
+                    }));
+                }
+            };
+
+            dataChannel = pc.createDataChannel('fileTransfer', {
+                ordered: true
+            });
+
+            dataChannel.onopen = () => console.log('DataChannel open');
+            dataChannel.onclose = () => console.log('DataChannel closed');
+
+            pc.createOffer().then(offer => {
+                pc.setLocalDescription(offer);
+                ws.send(JSON.stringify({ type: 'offer', data: offer }));
+            });
+        }
+
+        // 文件选择
+        document.getElementById('uploadArea').onclick = () => {
+            document.getElementById('fileInput').click();
+        };
+
+        document.getElementById('fileInput').onchange = (e) => {
+            files = Array.from(e.target.files);
+            renderFileList();
+            if (dataChannel && dataChannel.readyState === 'open') {
+                sendFiles();
+            }
+        };
+
+        function renderFileList() {
+            const list = document.getElementById('fileList');
+            list.innerHTML = files.map((f, i) => `
+                <div class="file-item" data-index="${i}">
+                    <span class="file-name">${f.name}</span>
+                    <span class="file-size">${formatSize(f.size)}</span>
+                    <div class="progress"><div class="progress-bar" style="width:0%"></div></div>
+                </div>
+            `).join('');
+        }
+
+        // 发送文件
+        async function sendFiles() {
+            for (let i = 0; i < files.length; i++) {
+                await sendFile(files[i], i);
+            }
+        }
+
+        async function sendFile(file, index) {
+            // 发送文件信息
+            dataChannel.send(JSON.stringify({
+                type: 'file-info',
+                name: file.name,
+                size: file.size
+            }));
+
+            // 分片发送
+            const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+            for (let i = 0; i < totalChunks; i++) {
+                const start = i * CHUNK_SIZE;
+                const end = Math.min(start + CHUNK_SIZE, file.size);
+                const chunk = file.slice(start, end);
+                const buffer = await chunk.arrayBuffer();
+                
+                dataChannel.send(buffer);
+                
+                // 更新进度
+                const progress = ((i + 1) / totalChunks) * 100;
+                updateProgress(index, progress);
+            }
+
+            // 发送完成标记
+            dataChannel.send(JSON.stringify({ type: 'file-done' }));
+        }
+
+        function updateProgress(index, percent) {
+            const item = document.querySelector(`[data-index="${index}"] .progress-bar`);
+            if (item) item.style.width = percent + '%';
+        }
+
+        function formatSize(bytes) {
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1024*1024) return (bytes/1024).toFixed(1) + ' KB';
+            if (bytes < 1024*1024*1024) return (bytes/1024/1024).toFixed(1) + ' MB';
+            return (bytes/1024/1024/1024).toFixed(2) + ' GB';
+        }
+
+        init();
+    </script>
+</body>
+</html>

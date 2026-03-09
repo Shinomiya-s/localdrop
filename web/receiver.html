@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>接收文件 - LocalDrop</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #f5f5f7;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container {
+            max-width: 600px;
+            margin: 0 auto;
+        }
+        .header {
+            text-align: center;
+            padding: 20px 0;
+        }
+        .header h1 {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .card {
+            background: white;
+            border-radius: 16px;
+            padding: 24px;
+            margin-bottom: 16px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+        }
+        .status {
+            text-align: center;
+            padding: 20px;
+        }
+        .status-icon {
+            font-size: 48px;
+            margin-bottom: 12px;
+        }
+        .status-text {
+            font-size: 18px;
+            color: #333;
+        }
+        .status-detail {
+            font-size: 14px;
+            color: #999;
+            margin-top: 8px;
+        }
+        .file-list {
+            margin-top: 16px;
+        }
+        .file-item {
+            display: flex;
+            align-items: center;
+            padding: 16px;
+            background: #f8f9fa;
+            border-radius: 12px;
+            margin-bottom: 12px;
+        }
+        .file-info {
+            flex: 1;
+        }
+        .file-name {
+            font-weight: 500;
+            margin-bottom: 4px;
+        }
+        .file-meta {
+            font-size: 12px;
+            color: #999;
+        }
+        .progress {
+            margin-top: 8px;
+            height: 6px;
+            background: #e0e0e0;
+            border-radius: 3px;
+            overflow: hidden;
+        }
+        .progress-bar {
+            height: 100%;
+            background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
+            transition: width 0.3s;
+        }
+        .btn {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 8px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            cursor: pointer;
+            font-size: 14px;
+        }
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>📥 接收文件</h1>
+        </div>
+
+        <div class="card">
+            <div class="status" id="status">
+                <div class="status-icon">⏳</div>
+                <div class="status-text">正在连接...</div>
+                <div class="status-detail">请等待发送方建立连接</div>
+            </div>
+        </div>
+
+        <div class="card file-list" id="fileList" style="display:none;">
+            <h3 style="margin-bottom: 16px;">接收的文件</h3>
+            <div id="files"></div>
+        </div>
+    </div>
+
+    <script>
+        let roomId, ws, pc, dataChannel;
+        let currentFile = null;
+        let receivedChunks = [];
+
+        function init() {
+            const params = new URLSearchParams(location.search);
+            roomId = params.get('room');
+            connectWebSocket();
+        }
+
+        function connectWebSocket() {
+            const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${location.host}/ws?room=${roomId}&role=receiver`);
+            
+            ws.onopen = () => {
+                console.log('WS connected');
+                updateStatus('connected');
+            };
+            
+            ws.onmessage = handleMessage;
+            ws.onclose = () => setTimeout(connectWebSocket, 3000);
+        }
+
+        async function handleMessage(event) {
+            const msg = JSON.parse(event.data);
+            console.log('Received:', msg);
+
+            switch(msg.type) {
+                case 'offer':
+                    await initWebRTC(msg.data);
+                    break;
+                case 'candidate':
+                    await pc.addIceCandidate(new RTCIceCandidate(msg.data));
+                    break;
+            }
+        }
+
+        async function initWebRTC(offer) {
+            pc = new RTCPeerConnection({
+                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+            });
+
+            pc.onicecandidate = (e) => {
+                if (e.candidate) {
+                    ws.send(JSON.stringify({
+                        type: 'candidate',
+                        data: e.candidate
+                    }));
+                }
+            };
+
+            pc.ondatachannel = (e) => {
+                dataChannel = e.channel;
+                dataChannel.onmessage = handleDataChannelMessage;
+                dataChannel.onopen = () => {
+                    console.log('DataChannel open');
+                    updateStatus('ready');
+                };
+            };
+
+            await pc.setRemoteDescription(new RTCSessionDescription(offer));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            
+            ws.send(JSON.stringify({ type: 'answer', data: answer }));
+        }
+
+        function handleDataChannelMessage(event) {
+            if (typeof event.data === 'string') {
+                const msg = JSON.parse(event.data);
+                
+                switch(msg.type) {
+                    case 'file-info':
+                        startFileReceive(msg);
+                        break;
+                    case 'file-done':
+                        finishFileReceive();
+                        break;
+                }
+            } else {
+                // 接收文件分片
+                receivedChunks.push(event.data);
+                updateReceiveProgress();
+            }
+        }
+
+        function startFileReceive(info) {
+            currentFile = info;
+            receivedChunks = [];
+            
+            document.getElementById('fileList').style.display = 'block';
+            const filesDiv = document.getElementById('files');
+            const safeId = 'file-' + info.name.replace(/[^a-zA-Z0-9]/g, '_');
+            filesDiv.innerHTML += `
+                <div class="file-item" id="${safeId}">
+                    <div class="file-info">
+                        <div class="file-name">${info.name}</div>
+                        <div class="file-meta">${formatSize(info.size)}</div>
+                        <div class="progress"><div class="progress-bar" style="width:0%"></div></div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function updateReceiveProgress() {
+            if (!currentFile) return;
+            
+            const received = receivedChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+            const progress = (received / currentFile.size) * 100;
+            
+            const safeId = 'file-' + currentFile.name.replace(/[^a-zA-Z0-9]/g, '_');
+            const bar = document.querySelector(`#${safeId} .progress-bar`);
+            if (bar) bar.style.width = progress + '%';
+        }
+
+        function finishFileReceive() {
+            // 合并分片
+            const blob = new Blob(receivedChunks);
+            const url = URL.createObjectURL(blob);
+            
+            // 创建下载链接
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = currentFile.name;
+            a.textContent = '下载';
+            a.className = 'btn';
+            
+            const safeId = 'file-' + currentFile.name.replace(/[^a-zA-Z0-9]/g, '_');
+            const fileItem = document.getElementById(safeId);
+            if (fileItem) fileItem.appendChild(a);
+            
+            // 自动下载
+            a.click();
+            
+            currentFile = null;
+            receivedChunks = [];
+        }
+
+        function updateStatus(state) {
+            const statusEl = document.getElementById('status');
+            
+            switch(state) {
+                case 'connected':
+                    statusEl.innerHTML = `
+                        <div class="status-icon">🔗</div>
+                        <div class="status-text">已连接服务器</div>
+                        <div class="status-detail">等待发送方建立 P2P 连接...</div>
+                    `;
+                    break;
+                case 'ready':
+                    statusEl.innerHTML = `
+                        <div class="status-icon">✅</div>
+                        <div class="status-text">准备就绪</div>
+                        <div class="status-detail">可以接收文件了</div>
+                    `;
+                    break;
+            }
+        }
+
+        function formatSize(bytes) {
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1024*1024) return (bytes/1024).toFixed(1) + ' KB';
+            if (bytes < 1024*1024*1024) return (bytes/1024/1024).toFixed(1) + ' MB';
+            return (bytes/1024/1024/1024).toFixed(2) + ' GB';
+        }
+
+        init();
+    </script>
+</body>
+</html>
